@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="Drag 400">
+<title>Drag 400</title>
+<style>
+body{margin:0;background:#000;color:#fff;font-family:-apple-system,sans-serif;text-align:center;
+padding:calc(env(safe-area-inset-top) + 16px) 16px 32px}
+#time{font-size:84px;font-weight:700;font-variant-numeric:tabular-nums}
+#speed{font-size:36px}#status{color:#fc0;min-height:44px}#gps{color:#888;font-size:14px}
+button{width:100%;padding:20px;border:0;border-radius:14px;font-size:22px;font-weight:700;background:#0c6;color:#000}
+table{width:100%;border-collapse:collapse;margin-top:16px;font-size:18px}
+td{padding:8px 0;border-bottom:1px solid #222;text-align:left}td+td{text-align:right}
+h3{margin:28px 0 0;color:#888;font-size:14px}
+</style>
+</head>
+<body>
+<div id="gps">GPS off</div>
+<div id="time">0.00</div>
+<div id="speed">0 km/h</div>
+<p id="status">Tap ARM while stopped</p>
+<button id="btn">ARM</button>
+<table id="splits"></table>
+<h3>BEST 400 m RUNS</h3>
+<table id="hist"></table>
+<script>
+/*ENGINE*/
+function Engine(){
+  const marks=[["60 ft",18.288],["100 m",100],["200 m",200],["400 m",400]];
+  const e={state:"waiting",splits:{},dist:0,t0:null};
+  let still=null,first=null,prev=null,i=0;
+  function reset(s){e.state="waiting";e.splits={};e.dist=0;e.t0=null;i=0;first=null;still=s;}
+  function step(s){
+    const dt=s.t-prev.t,a=(s.v-prev.v)/dt,d1=e.dist+(prev.v+s.v)/2*dt;
+    while(i<marks.length&&d1>=marks[i][1]){
+      const need=marks[i][1]-e.dist;
+      const tau=Math.abs(a)<1e-6?need/prev.v:(-prev.v+Math.sqrt(Math.max(0,prev.v*prev.v+2*a*need)))/a;
+      e.splits[marks[i][0]]={time:prev.t+tau-e.t0,kmh:(prev.v+a*tau)*3.6};i++;
+    }
+    const V=100/3.6;
+    if(!e.splits["0-100 km/h"]&&prev.v<V&&s.v>=V)
+      e.splits["0-100 km/h"]={time:prev.t+(V-prev.v)/a-e.t0,kmh:100};
+    e.dist=d1;prev=s;
+    if(i===marks.length)e.state="done";
+  }
+  e.push=function(s){
+    if(e.state==="done")return;
+    if(e.state==="running"){
+      if(s.t<=prev.t)return;
+      if(s.t-prev.t>3){e.state="lost";return;}
+      step(s);
+      if(e.state==="running"&&s.v<0.5)reset(s);
+      return;
+    }
+    if(e.state==="lost")return;
+    if(s.v<0.5){reset(s);return;}
+    if(!still){e.state="waiting";return;}
+    if(!first){first=s;return;}
+    if(s.t<=first.t)return;
+    if(s.v<1.5||s.v<=first.v){first=s;still=null;return;}
+    const a=(s.v-first.v)/(s.t-first.t);
+    e.t0=Math.min(first.t,Math.max(still.t,first.t-first.v/a));
+    prev={t:e.t0,v:0};e.state="running";
+    step(first);if(e.state==="running")step(s);
+  };
+  e.ready=()=>e.state==="waiting"&&still!==null;
+  return e;
+}
+/*END*/
+const $=id=>document.getElementById(id);
+let engine=null,watch=null,lock=null,tick=null,offset=0;
+function load(){try{return JSON.parse(localStorage.getItem("runs"))||[]}catch(x){return[]}}
+function save(r){try{localStorage.setItem("runs",JSON.stringify(r))}catch(x){}}
+function history(){$("hist").innerHTML=load().map(r=>`<tr><td>${r.date}</td><td>${r.time.toFixed(2)} s @ ${Math.round(r.kmh)} km/h</td></tr>`).join("")}
+function splits(){$("splits").innerHTML=Object.entries(engine.splits).map(([n,s])=>`<tr><td>${n}</td><td>${s.time.toFixed(2)} s${n==="0-100 km/h"?"":" @ "+Math.round(s.kmh)+" km/h"}</td></tr>`).join("")}
+function stop(msg){
+  navigator.geolocation.clearWatch(watch);watch=null;clearInterval(tick);
+  if(lock){lock.release().catch(()=>{});lock=null}
+  $("btn").textContent="ARM";$("status").textContent=msg;
+}
+function onPos(p){
+  const c=p.coords,t=p.timestamp/1000,acc=Math.round(c.accuracy);
+  $("gps").textContent="GPS accuracy ±"+acc+" m";
+  if(c.speed===null||c.speed<0||c.accuracy>20){if(engine.state!=="running")$("status").textContent="Waiting for a good GPS signal";return}
+  offset=Date.now()/1000-t;
+  $("speed").textContent=Math.round(c.speed*3.6)+" km/h";
+  engine.push({t,v:c.speed});splits();
+  if(engine.state==="running")$("status").textContent="RUNNING · "+Math.round(engine.dist)+" m";
+  else if(engine.state==="done"){
+    const f=engine.splits["400 m"];$("time").textContent=f.time.toFixed(2);
+    const r=load();r.push({date:new Date().toLocaleDateString(),time:f.time,kmh:f.kmh});
+    r.sort((a,b)=>a.time-b.time);save(r.slice(0,10));history();stop("Finished. Slow down safely.");
+  }else if(engine.state==="lost")stop("GPS dropped. Run cancelled.");
+  else{$("time").textContent="0.00";$("status").textContent=engine.ready()?"READY. Go when you like.":"Come to a full stop"}
+}
+$("btn").onclick=async()=>{
+  if(watch!==null)return stop("Cancelled");
+  if(!navigator.geolocation)return $("status").textContent="No GPS available";
+  engine=Engine();splits();$("time").textContent="0.00";$("btn").textContent="CANCEL";$("status").textContent="Finding GPS...";
+  watch=navigator.geolocation.watchPosition(onPos,err=>{if(err.code===1)stop("Allow location access, with Precise Location on");else $("status").textContent="Searching for GPS..."},{enableHighAccuracy:true,maximumAge:0});
+  tick=setInterval(()=>{if(engine.state==="running")$("time").textContent=Math.max(0,Date.now()/1000-offset-engine.t0).toFixed(2)},50);
+  try{lock=await navigator.wakeLock.request("screen")}catch(x){}
+};
+history();
+</script>
+</body>
+</html>
