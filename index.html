@@ -73,13 +73,39 @@ function Engine(){
 /*END*/
 const $=id=>document.getElementById(id);
 let engine=null,watch=null,lock=null,tick=null,offset=0;
+let audio=null;
+function unlockAudio(){
+  try{
+    if(navigator.audioSession)navigator.audioSession.type="playback";
+    audio=audio||new (window.AudioContext||window.webkitAudioContext)();
+    audio.resume().catch(()=>{});
+    tone(880,0,.12);
+  }catch(x){}
+}
+function tone(freq,start,len){
+  if(!audio)return;
+  const o=audio.createOscillator(),g=audio.createGain(),t=audio.currentTime+start;
+  o.type="square";o.frequency.value=freq;g.gain.value=.5;
+  o.connect(g).connect(audio.destination);o.start(t);o.stop(t+len);
+}
+function finishSound(){
+  if(audio)audio.resume().catch(()=>{});
+  tone(1320,0,.2);tone(1320,.3,.2);tone(1760,.6,.8);
+}
+// keep the screen on for as long as the app is visible
+async function keepAwake(){
+  if(!navigator.wakeLock||document.visibilityState!=="visible"||(lock&&!lock.released))return;
+  try{lock=await navigator.wakeLock.request("screen")}catch(x){}
+}
+document.addEventListener("visibilitychange",keepAwake);
+document.addEventListener("click",keepAwake);
+keepAwake();
 function load(){try{return JSON.parse(localStorage.getItem("runs"))||[]}catch(x){return[]}}
 function save(r){try{localStorage.setItem("runs",JSON.stringify(r))}catch(x){}}
 function history(){$("hist").innerHTML=load().map(r=>`<tr><td>${r.date}</td><td>${r.time.toFixed(2)} s @ ${Math.round(r.kmh)} km/h</td></tr>`).join("")}
 function splits(){$("splits").innerHTML=Object.entries(engine.splits).map(([n,s])=>`<tr><td>${n}</td><td>${s.time.toFixed(2)} s${n==="0-100 km/h"?"":" @ "+Math.round(s.kmh)+" km/h"}</td></tr>`).join("")}
 function stop(msg){
   navigator.geolocation.clearWatch(watch);watch=null;clearInterval(tick);
-  if(lock){lock.release().catch(()=>{});lock=null}
   $("btn").textContent="ARM";$("status").textContent=msg;
 }
 function onPos(p){
@@ -93,17 +119,16 @@ function onPos(p){
   else if(engine.state==="done"){
     const f=engine.splits["400 m"];$("time").textContent=f.time.toFixed(2);
     const r=load();r.push({date:new Date().toLocaleDateString(),time:f.time,kmh:f.kmh});
-    r.sort((a,b)=>a.time-b.time);save(r.slice(0,10));history();stop("Finished. Slow down safely.");
+    r.sort((a,b)=>a.time-b.time);save(r.slice(0,10));history();finishSound();stop("Finished. Slow down safely.");
   }else if(engine.state==="lost")stop("GPS dropped. Run cancelled.");
   else{$("time").textContent="0.00";$("status").textContent=engine.ready()?"READY. Go when you like.":"Come to a full stop"}
 }
-$("btn").onclick=async()=>{
+$("btn").onclick=()=>{
   if(watch!==null)return stop("Cancelled");
   if(!navigator.geolocation)return $("status").textContent="No GPS available";
-  engine=Engine();splits();$("time").textContent="0.00";$("btn").textContent="CANCEL";$("status").textContent="Finding GPS...";
+  unlockAudio();engine=Engine();splits();$("time").textContent="0.00";$("btn").textContent="CANCEL";$("status").textContent="Finding GPS...";
   watch=navigator.geolocation.watchPosition(onPos,err=>{if(err.code===1)stop("Allow location access, with Precise Location on");else $("status").textContent="Searching for GPS..."},{enableHighAccuracy:true,maximumAge:0});
   tick=setInterval(()=>{if(engine.state==="running")$("time").textContent=Math.max(0,Date.now()/1000-offset-engine.t0).toFixed(2)},50);
-  try{lock=await navigator.wakeLock.request("screen")}catch(x){}
 };
 history();
 </script>
