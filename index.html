@@ -33,7 +33,42 @@ function Engine(){
   const marks=[["60 ft",18.288],["100 m",100],["200 m",200],["400 m",400]];
   const e={state:"waiting",splits:{},dist:0,t0:null};
   let still=null,first=null,prev=null,i=0;
-  function reset(s){e.state="waiting";e.splits={};e.dist=0;e.t0=null;i=0;first=null;still=s;}
+  function reset(s){e.state="waiting";e.launched=false;e.splits={};e.dist=0;e.t0=null;i=0;first=null;still=s;}
+  // motion sensor: gravity-free acceleration in the phone's own axes
+  let buf=[],launch=null,quiet=true;
+  e.launched=false;
+  e.motion=function(t,x,y,z){
+    buf.push({t,x,y,z});
+    while(buf.length&&buf[0].t<t-10)buf.shift();
+    if(e.state!=="waiting")return;
+    const w=buf.filter(m=>m.t>t-0.4);
+    if(w.length<8||t-w[0].t<0.3)return;
+    const mean=k=>w.reduce((n,m)=>n+m[k],0)/w.length;
+    const x0=mean("x"),y0=mean("y"),z0=mean("z"),g=Math.hypot(x0,y0,z0);
+    if(g<0.6){quiet=true;return}
+    if(g<1.5||!quiet)return;
+    quiet=false;
+    if(launch&&t-launch.t<4)return;
+    const f={x:x0/g,y:y0/g,z:z0/g};
+    let i0=buf.length-1;
+    while(i0>0&&t-buf[i0-1].t<1&&buf[i0-1].x*f.x+buf[i0-1].y*f.y+buf[i0-1].z*f.z>0.5)i0--;
+    launch={t:buf[i0].t,f};
+  };
+  // shape the speed curve between two GPS fixes, still matching both of them
+  function fill(s){
+    if(!e.launched)return [s];
+    const f=launch.f,pts=buf.filter(m=>m.t>prev.t&&m.t<s.t);
+    const span=s.t-prev.t;
+    if(pts.length<span*10)return [s];
+    let sum=0,t=prev.t,a=pts[0].x*f.x+pts[0].y*f.y+pts[0].z*f.z;
+    const path=pts.map(m=>{const n=m.x*f.x+m.y*f.y+m.z*f.z;sum+=(a+n)/2*(m.t-t);t=m.t;a=n;return {t,i:sum}});
+    sum+=a*(s.t-t);
+    const err=s.v-prev.v-sum,t1=prev.t,v1=prev.v;
+    return path.map(q=>({t:q.t,v:Math.max(0,v1+q.i+err*(q.t-t1)/span)})).concat([s]);
+  }
+  function advance(s){
+    for(const q of fill(s)){step(q);if(e.state==="done")break}
+  }
   function step(s){
     const dt=s.t-prev.t,a=(s.v-prev.v)/dt,d1=e.dist+(prev.v+s.v)/2*dt;
     while(i<marks.length&&d1>=marks[i][1]){
@@ -52,7 +87,7 @@ function Engine(){
     if(e.state==="running"){
       if(s.t<=prev.t)return;
       if(s.t-prev.t>3){e.state="lost";return;}
-      step(s);
+      advance(s);
       if(e.state==="running"&&s.v<0.5)reset(s);
       return;
     }
@@ -64,15 +99,17 @@ function Engine(){
     if(s.v<1.5||s.v<=first.v){first=s;still=null;return;}
     const a=(s.v-first.v)/(s.t-first.t);
     e.t0=Math.min(first.t,Math.max(still.t,first.t-first.v/a));
+    e.launched=!!launch&&launch.t>=still.t-1.5&&launch.t<first.t;
+    if(e.launched)e.t0=launch.t;
     prev={t:e.t0,v:0};e.state="running";
-    step(first);if(e.state==="running")step(s);
+    advance(first);if(e.state==="running")advance(s);
   };
   e.ready=()=>e.state==="waiting"&&still!==null;
   return e;
 }
 /*END*/
 const $=id=>document.getElementById(id);
-let engine=null,watch=null,lock=null,tick=null,offset=0;
+let motionOn=false,engine=null,watch=null,lock=null,tick=null,offset=0;
 let audio=null;
 function unlockAudio(){
   try{
@@ -110,7 +147,7 @@ function stop(msg){
 }
 function onPos(p){
   const c=p.coords,t=p.timestamp/1000,acc=Math.round(c.accuracy);
-  $("gps").textContent="GPS accuracy ±"+acc+" m";
+  $("gps").textContent="GPS accuracy ±"+acc+" m · motion "+(motionOn?"on":"off");
   if(c.speed===null||c.speed<0||c.accuracy>20){if(engine.state!=="running")$("status").textContent="Waiting for a good GPS signal";return}
   offset=Date.now()/1000-t;
   $("speed").textContent=Math.round(c.speed*3.6)+" km/h";
@@ -123,10 +160,24 @@ function onPos(p){
   }else if(engine.state==="lost")stop("GPS dropped. Run cancelled.");
   else{$("time").textContent="0.00";$("status").textContent=engine.ready()?"READY. Go when you like.":"Come to a full stop"}
 }
+function onMotion(ev){
+  const a=ev.acceleration;
+  if(!a||a.x===null||watch===null)return;
+  motionOn=true;
+  engine.motion(Date.now()/1000,a.x,a.y,a.z);
+}
+function startMotion(){
+  const D=window.DeviceMotionEvent;
+  if(!D)return;
+  const listen=()=>window.addEventListener("devicemotion",onMotion);
+  // iOS only allows this request directly from a tap
+  if(D.requestPermission)D.requestPermission().then(r=>{if(r==="granted")listen()}).catch(()=>{});
+  else listen();
+}
 $("btn").onclick=()=>{
   if(watch!==null)return stop("Cancelled");
   if(!navigator.geolocation)return $("status").textContent="No GPS available";
-  unlockAudio();engine=Engine();splits();$("time").textContent="0.00";$("btn").textContent="CANCEL";$("status").textContent="Finding GPS...";
+  startMotion();unlockAudio();engine=Engine();splits();$("time").textContent="0.00";$("btn").textContent="CANCEL";$("status").textContent="Finding GPS...";
   watch=navigator.geolocation.watchPosition(onPos,err=>{if(err.code===1)stop("Allow location access, with Precise Location on");else $("status").textContent="Searching for GPS..."},{enableHighAccuracy:true,maximumAge:0});
   tick=setInterval(()=>{if(engine.state==="running")$("time").textContent=Math.max(0,Date.now()/1000-offset-engine.t0).toFixed(2)},50);
 };
