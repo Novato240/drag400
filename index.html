@@ -66,6 +66,18 @@ function Engine(){
     const err=s.v-prev.v-sum,t1=prev.t,v1=prev.v;
     return path.map(q=>({t:q.t,v:Math.max(0,v1+q.i+err*(q.t-t1)/span)})).concat([s]);
   }
+  // how late GPS speed is: when did the motion sensor reach that same speed?
+  function lagOf(p){
+    const f=launch.f;let sum=0,t=launch.t,a=0;
+    for(const m of buf){
+      if(m.t<=launch.t)continue;
+      const n=m.x*f.x+m.y*f.y+m.z*f.z;sum+=(a+n)/2*(m.t-t);t=m.t;a=n;
+      if(sum>=p.v)return p.t-m.t;
+    }
+    return 0;
+  }
+  let lag=0;
+  const late=s=>({t:s.t-lag,v:s.v});
   function advance(s){
     for(const q of fill(s)){step(q);if(e.state==="done")break}
   }
@@ -85,9 +97,9 @@ function Engine(){
   e.push=function(s){
     if(e.state==="done")return;
     if(e.state==="running"){
-      if(s.t<=prev.t)return;
-      if(s.t-prev.t>3){e.state="lost";return;}
-      advance(s);
+      if(s.t-lag<=prev.t)return;
+      if(s.t-lag-prev.t>3){e.state="lost";return;}
+      advance(late(s));
       if(e.state==="running"&&s.v<0.5)reset(s);
       return;
     }
@@ -100,9 +112,10 @@ function Engine(){
     const a=(s.v-first.v)/(s.t-first.t);
     e.t0=Math.min(first.t,Math.max(still.t,first.t-first.v/a));
     e.launched=!!launch&&launch.t>=still.t-1.5&&launch.t<first.t;
-    if(e.launched)e.t0=launch.t;
+    lag=0;
+    if(e.launched){e.t0=launch.t;lag=Math.min(1.5,Math.max(0,(lagOf(first)+lagOf(s))/2))}
     prev={t:e.t0,v:0};e.state="running";
-    advance(first);if(e.state==="running")advance(s);
+    advance(late(first));if(e.state==="running")advance(late(s));
   };
   e.ready=()=>e.state==="waiting"&&still!==null;
   return e;
